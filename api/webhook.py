@@ -16,6 +16,12 @@ MODEL          = os.environ.get("AI_MODEL", "deepseek-v4.1-flash-1017")
 
 SYSTEM_PROMPT = "Kamu asisten AI yang membantu dan ramah. Jawab ringkas, jelas, bahasa Indonesia."
 
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 
 def send_message(chat_id: int, text: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -28,7 +34,10 @@ def send_message(chat_id: int, text: str):
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(payload).encode(),
-                    headers={"Content-Type": "application/json"},
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": BROWSER_UA,
+                    },
                 )
                 urllib.request.urlopen(req, timeout=8)
                 break
@@ -36,32 +45,69 @@ def send_message(chat_id: int, text: str):
                 continue
 
 
-def ask_ai(text: str) -> str:
+def _ai_request(payload: dict, extra_headers: dict):
     url = f"{BASE_URL.rstrip('/')}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {API_KEY}",
+        "User-Agent": BROWSER_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+        "Origin": BASE_URL.rstrip("/"),
+        "Referer": BASE_URL.rstrip("/") + "/",
+    }
+    headers.update(extra_headers)
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers=headers,
+    )
+    with urllib.request.urlopen(req, timeout=9) as resp:
+        return json.loads(resp.read().decode())
+
+
+def ask_ai(text: str) -> str:
     payload = {
         "model": MODEL,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": text},
         ],
+        "stream": False,
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {API_KEY}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=9) as resp:
-            data = json.loads(resp.read().decode())
+
+    last_err = None
+
+    # percobaan 1: header browser penuh
+    # percobaan 2: tambah referer openai-style (kalau provider pakai CF extra check)
+    # percobaan 3: minim header standar
+    attempts = [
+        {},
+        {"HTTP-Referer": "https://ryooxitbot.vercel.app",
+         "X-Title": "RyooXit Bot"},
+        {"X-Requested-With": "XMLHttpRequest"},
+    ]
+
+    for extra in attempts:
+        try:
+            data = _ai_request(payload, extra)
             return data["choices"][0]["message"]["content"] or "(kosong)"
-    except urllib.error.HTTPError as e:
-        body = e.read().decode()[:200]
-        return f"⚠️ AI error {e.code}: {body}"
-    except Exception as e:
-        return f"⚠️ error: {type(e).__name__}: {e}"
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode()[:300]
+            except Exception:
+                body = ""
+            last_err = f"AI error {e.code}: {body}"
+            # 401/403/1010 → coba attempt berikutnya dengan header beda
+            if e.code in (401, 403, 429, 500, 502, 503, 504):
+                continue
+            break
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+            continue
+
+    return f"⚠️ {last_err}"
 
 
 class handler(BaseHTTPRequestHandler):
