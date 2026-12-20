@@ -14,6 +14,9 @@ API_KEY        = os.environ["AI_API_KEY"]
 BASE_URL       = os.environ.get("AI_BASE_URL", "https://bansos.gratis/v1")
 MODEL          = os.environ.get("AI_MODEL", "deepseek-v4.1-flash-1017")
 
+# fallback kalau model utama kena 503/timeout
+FALLBACK_MODELS = ["qwen4-max", "glm-5.4", "minimax-m4"]
+
 SYSTEM_PROMPT = "Kamu asisten AI yang membantu dan ramah. Jawab ringkas, jelas, bahasa Indonesia."
 
 BROWSER_UA = (
@@ -45,8 +48,13 @@ def send_message(chat_id: int, text: str):
                 continue
 
 
-def _ai_request(payload: dict, extra_headers: dict):
+def _call_model(model: str, messages: list, timeout: int = 6) -> str:
     url = f"{BASE_URL.rstrip('/')}/chat/completions"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+    }
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {API_KEY}",
@@ -56,58 +64,55 @@ def _ai_request(payload: dict, extra_headers: dict):
         "Origin": BASE_URL.rstrip("/"),
         "Referer": BASE_URL.rstrip("/") + "/",
     }
-    headers.update(extra_headers)
-
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
         headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=9) as resp:
-        return json.loads(resp.read().decode())
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode())
+        return data["choices"][0]["message"]["content"] or "(kosong)"
 
 
 def ask_ai(text: str) -> str:
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": text},
-        ],
-        "stream": False,
-    }
-
-    last_err = None
-
-    # percobaan 1: header browser penuh
-    # percobaan 2: tambah referer openai-style (kalau provider pakai CF extra check)
-    # percobaan 3: minim header standar
-    attempts = [
-        {},
-        {"HTTP-Referer": "https://ryooxitbot.vercel.app",
-         "X-Title": "RyooXit Bot"},
-        {"X-Requested-With": "XMLHttpRequest"},
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": text},
     ]
 
-    for extra in attempts:
+    # coba model utama dulu, timeout pendek (6s)
+    try:
+        return _call_model(MODEL, messages, timeout=6)
+    except urllib.error.HTTPError as e:
+        body = ""
         try:
-            data = _ai_request(payload, extra)
-            return data["choices"][0]["message"]["content"] or "(kosong)"
-        except urllib.error.HTTPError as e:
-            try:
-                body = e.read().decode()[:300]
-            except Exception:
-                body = ""
-            last_err = f"AI error {e.code}: {body}"
-            # 401/403/1010 → coba attempt berikutnya dengan header beda
-            if e.code in (401, 403, 429, 500, 502, 503, 504):
-                continue
-            break
-        except Exception as e:
-            last_err = f"{type(e).__name__}: {e}"
-            continue
+            body = e.read().decode()[:200]
+        except Exception:
+            pass
 
-    return f"⚠️ {last_err}"
+        # 503 queue penuh / 429 / 500 → coba fallback model
+        if e.code in (429, 500, 502, 503, 504):
+            last_err = e.code
+            for fb in FALLBACK_MODELS:
+                try:
+                    return _call_model(fb, messages, timeout=4)
+                except Exception:
+                    continue
+            return "⚠️ Server AI lagi penuh (antrian 503). Coba lagi 10–30 detik lagi ya."
+
+        if e.code == 403 and "1010" in body:
+            return "⚠️ Request diblokir Cloudflare (1010). Coba lagi bentar."
+
+        return f"⚠️ AI error {e.code}: {body}"
+
+    except Exception as e:
+        # timeout / koneksi lambat → coba 1 fallback cepat
+        for fb in FALLBACK_MODELS[:1]:
+            try:
+                return _call_model(fb, messages, timeout=3)
+            except Exception:
+                continue
+        return "⚠️ Server AI timeout / lemot. Coba lagi bentar ya."
 
 
 class handler(BaseHTTPRequestHandler):
